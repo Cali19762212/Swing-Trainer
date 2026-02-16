@@ -1,0 +1,717 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Slider } from "@/components/ui/slider";
+import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Progress } from "@/components/ui/progress";
+import { CheckCircle2, XCircle, RotateCcw, HelpCircle, ChevronRight } from "lucide-react";
+
+// --- Swing High/Low Trainer ---
+// Goal: You click chart points to mark swing highs/lows like you would on a real chart.
+// Progression is segment-based (like scrolling through a chart).
+// Level 1: mark swing highs only
+// Level 2: mark swing lows only
+// Level 3: mark both
+
+// A swing high is defined here as: price[i] > all prices in [i-L..i-1] and [i+1..i+L]
+// A swing low is defined here as: price[i] < all prices in [i-L..i-1] and [i+1..i+L]
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function generateSeries({ length = 160, seed = 42 }) {
+  const rand = mulberry32(seed);
+  const out = [];
+  let p = 100;
+  let drift = (rand() - 0.5) * 0.02;
+
+  for (let i = 0; i < length; i++) {
+    // occasionally change drift to create regimes
+    if (i % 35 === 0 && i !== 0) {
+      drift = (rand() - 0.5) * 0.06;
+    }
+    const vol = 0.5 + rand() * 1.5;
+    const shock = (rand() - 0.5) * vol;
+    p = Math.max(10, p + shock + drift);
+
+    // add some micro-structure wiggle
+    p += Math.sin(i / 4) * 0.12;
+
+    out.push({ i, p: Number(p.toFixed(3)) });
+  }
+  return out;
+}
+
+function computePivots(series, L) {
+  const highs = new Set();
+  const lows = new Set();
+  for (let i = L; i < series.length - L; i++) {
+    const v = series[i].p;
+    let isHigh = true;
+    let isLow = true;
+    for (let k = 1; k <= L; k++) {
+      if (series[i - k].p >= v || series[i + k].p >= v) isHigh = false;
+      if (series[i - k].p <= v || series[i + k].p <= v) isLow = false;
+      if (!isHigh && !isLow) break;
+    }
+    if (isHigh) highs.add(i);
+    if (isLow) lows.add(i);
+  }
+  return { highs, lows };
+}
+
+function clamp(n, a, b) {
+  return Math.max(a, Math.min(b, n));
+}
+
+function fmtPct(n) {
+  return `${Math.round(n * 100)}%`;
+}
+
+function useResizeObserver(ref) {
+  const [size, setSize] = useState({ width: 0, height: 0 });
+  useEffect(() => {
+    if (!ref.current) return;
+    const el = ref.current;
+    const ro = new ResizeObserver((entries) => {
+      const cr = entries[0].contentRect;
+      setSize({ width: cr.width, height: cr.height });
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+  return size;
+}
+
+function Chart({ series, segment, selectedHighs, selectedLows, pivots, mode, onTogglePoint, reveal }) {
+  const wrapRef = useRef(null);
+  const { width } = useResizeObserver(wrapRef);
+
+  const height = 340;
+  const pad = 18;
+  const { start, end } = segment;
+  const window = series.slice(start, end + 1);
+
+  const minP = useMemo(() => Math.min(...window.map((d) => d.p)), [window]);
+  const maxP = useMemo(() => Math.max(...window.map((d) => d.p)), [window]);
+
+  const xFor = (idx) => {
+    const n = end - start;
+    if (n <= 0) return pad;
+    const t = (idx - start) / n;
+    return pad + t * (Math.max(0, width - pad * 2));
+  };
+
+  const yFor = (price) => {
+    const span = maxP - minP || 1;
+    const t = (price - minP) / span;
+    return height - pad - t * (height - pad * 2);
+  };
+
+  const pathD = useMemo(() => {
+    if (window.length === 0) return "";
+    return window
+      .map((d, j) => {
+        const x = xFor(d.i);
+        const y = yFor(d.p);
+        return `${j === 0 ? "M" : "L"} ${x.toFixed(2)} ${y.toFixed(2)}`;
+      })
+      .join(" ");
+  }, [window, width, minP, maxP, start, end]);
+
+  const dots = useMemo(() => {
+    return window.map((d) => {
+      const i = d.i;
+      const isSelHigh = selectedHighs.has(i);
+      const isSelLow = selectedLows.has(i);
+      const trueHigh = pivots.highs.has(i);
+      const trueLow = pivots.lows.has(i);
+
+      const showTrue = reveal;
+      const shouldRenderPoint = true;
+
+      // allowed clicks by mode
+      const allowHigh = mode === "highs" || mode === "both";
+      const allowLow = mode === "lows" || mode === "both";
+
+      return {
+        i,
+        x: xFor(i),
+        y: yFor(d.p),
+        p: d.p,
+        isSelHigh,
+        isSelLow,
+        trueHigh,
+        trueLow,
+        allowHigh,
+        allowLow,
+        showTrue,
+        shouldRenderPoint,
+      };
+    });
+  }, [window, width, pivots, selectedHighs, selectedLows, mode, reveal, minP, maxP, start, end]);
+
+  return (
+    <div ref={wrapRef} className="w-full">
+      <svg width={width} height={height} className="rounded-2xl bg-white shadow-sm border">
+        {/* grid */}
+        {[0.2, 0.4, 0.6, 0.8].map((t) => {
+          const y = pad + t * (height - pad * 2);
+          return <line key={t} x1={pad} y1={y} x2={Math.max(pad, width - pad)} y2={y} stroke="rgba(0,0,0,0.06)" />;
+        })}
+
+        <path d={pathD} fill="none" stroke="black" strokeWidth={2.2} strokeLinejoin="round" strokeLinecap="round" />
+
+        {/* points */}
+        {dots.map((pt) => {
+          if (!pt.shouldRenderPoint) return null;
+
+          const r = 3.5;
+          const hitR = 12;
+
+          // Determine marker display
+          const showHighMarker = pt.isSelHigh;
+          const showLowMarker = pt.isSelLow;
+
+          const showTruthHigh = pt.showTrue && pt.trueHigh;
+          const showTruthLow = pt.showTrue && pt.trueLow;
+
+          return (
+            <g key={pt.i}>
+              {/* hit area */}
+              <circle
+                cx={pt.x}
+                cy={pt.y}
+                r={hitR}
+                fill="transparent"
+                onClick={() => onTogglePoint(pt.i)}
+                style={{ cursor: "pointer" }}
+              />
+
+              <circle cx={pt.x} cy={pt.y} r={r} fill="rgba(0,0,0,0.55)" />
+
+              {/* selected markers */}
+              {showHighMarker && (
+                <polygon
+                  points={`${pt.x},${pt.y - 16} ${pt.x - 8},${pt.y - 4} ${pt.x + 8},${pt.y - 4}`}
+                  fill="rgba(0,0,0,0.85)"
+                />
+              )}
+              {showLowMarker && (
+                <polygon
+                  points={`${pt.x},${pt.y + 16} ${pt.x - 8},${pt.y + 4} ${pt.x + 8},${pt.y + 4}`}
+                  fill="rgba(0,0,0,0.85)"
+                />
+              )}
+
+              {/* truth overlay (dashed ring) */}
+              {showTruthHigh && <circle cx={pt.x} cy={pt.y} r={10} fill="none" stroke="black" strokeDasharray="4 3" />}
+              {showTruthLow && <circle cx={pt.x} cy={pt.y} r={10} fill="none" stroke="black" strokeDasharray="4 3" />}
+            </g>
+          );
+        })}
+
+        {/* axis labels */}
+        <text x={pad} y={pad - 4} fontSize={12} fill="rgba(0,0,0,0.55)">
+          {maxP.toFixed(2)}
+        </text>
+        <text x={pad} y={height - 6} fontSize={12} fill="rgba(0,0,0,0.55)">
+          {minP.toFixed(2)}
+        </text>
+      </svg>
+
+      <div className="mt-2 text-xs text-muted-foreground flex flex-wrap gap-2 items-center">
+        <span>Click points to mark:</span>
+        <Badge variant="secondary">▲ Swing High</Badge>
+        <Badge variant="secondary">▼ Swing Low</Badge>
+        <span className="ml-auto">Segment: {start}–{end}</span>
+      </div>
+    </div>
+  );
+}
+
+function scoreSelections({ segment, pivots, selectedHighs, selectedLows, mode }) {
+  const { start, end } = segment;
+
+  const truthHigh = new Set([...pivots.highs].filter((i) => i >= start && i <= end));
+  const truthLow = new Set([...pivots.lows].filter((i) => i >= start && i <= end));
+
+  const selHigh = new Set([...selectedHighs].filter((i) => i >= start && i <= end));
+  const selLow = new Set([...selectedLows].filter((i) => i >= start && i <= end));
+
+  const tp = (setA, setB) => {
+    let c = 0;
+    for (const x of setA) if (setB.has(x)) c++;
+    return c;
+  };
+
+  const fp = (sel, truth) => {
+    let c = 0;
+    for (const x of sel) if (!truth.has(x)) c++;
+    return c;
+  };
+
+  const fn = (truth, sel) => {
+    let c = 0;
+    for (const x of truth) if (!sel.has(x)) c++;
+    return c;
+  };
+
+  let totalTruth = 0;
+  let totalTP = 0;
+  let totalFP = 0;
+  let totalFN = 0;
+
+  if (mode === "highs" || mode === "both") {
+    totalTruth += truthHigh.size;
+    totalTP += tp(selHigh, truthHigh);
+    totalFP += fp(selHigh, truthHigh);
+    totalFN += fn(truthHigh, selHigh);
+  }
+
+  if (mode === "lows" || mode === "both") {
+    totalTruth += truthLow.size;
+    totalTP += tp(selLow, truthLow);
+    totalFP += fp(selLow, truthLow);
+    totalFN += fn(truthLow, selLow);
+  }
+
+  const precision = totalTP + totalFP === 0 ? 0 : totalTP / (totalTP + totalFP);
+  const recall = totalTruth === 0 ? 1 : totalTP / totalTruth;
+  const f1 = precision + recall === 0 ? 0 : (2 * precision * recall) / (precision + recall);
+
+  return {
+    truthHigh: truthHigh.size,
+    truthLow: truthLow.size,
+    totalTruth,
+    tp: totalTP,
+    fp: totalFP,
+    fn: totalFN,
+    precision,
+    recall,
+    f1,
+  };
+}
+
+export default function SwingTrainerApp() {
+  const [seed, setSeed] = useState(42);
+  const [length, setLength] = useState(180);
+  const [lookback, setLookback] = useState(2);
+  const [segmentSize, setSegmentSize] = useState(45);
+
+  const [level, setLevel] = useState("highs"); // highs | lows | both
+  const [segmentIndex, setSegmentIndex] = useState(0);
+
+  const [selectedHighs, setSelectedHighs] = useState(() => new Set());
+  const [selectedLows, setSelectedLows] = useState(() => new Set());
+
+  const [reveal, setReveal] = useState(false);
+  const [lastCheck, setLastCheck] = useState(null);
+
+  const series = useMemo(() => generateSeries({ length, seed }), [length, seed]);
+  const pivots = useMemo(() => computePivots(series, lookback), [series, lookback]);
+
+  const totalSegments = useMemo(() => {
+    const usable = Math.max(1, series.length - 1);
+    return Math.max(1, Math.ceil(usable / segmentSize));
+  }, [series.length, segmentSize]);
+
+  const segment = useMemo(() => {
+    const start = clamp(segmentIndex * segmentSize, 0, Math.max(0, series.length - 1));
+    const end = clamp(start + segmentSize - 1, 0, series.length - 1);
+    return { start, end };
+  }, [segmentIndex, segmentSize, series.length]);
+
+  const currentMode = level;
+
+  function togglePoint(i) {
+    // In single-mode levels, clicking toggles that mode only.
+    // In BOTH mode, we alternate: first click = high, second click = low, third removes, etc.
+
+    if (currentMode === "highs") {
+      setSelectedHighs((prev) => {
+        const n = new Set(prev);
+        if (n.has(i)) n.delete(i);
+        else n.add(i);
+        return n;
+      });
+      return;
+    }
+
+    if (currentMode === "lows") {
+      setSelectedLows((prev) => {
+        const n = new Set(prev);
+        if (n.has(i)) n.delete(i);
+        else n.add(i);
+        return n;
+      });
+      return;
+    }
+
+    // both: cycle state none -> high -> low -> none
+    const isH = selectedHighs.has(i);
+    const isL = selectedLows.has(i);
+    if (!isH && !isL) {
+      setSelectedHighs((prev) => new Set(prev).add(i));
+      return;
+    }
+    if (isH && !isL) {
+      setSelectedHighs((prev) => {
+        const n = new Set(prev);
+        n.delete(i);
+        return n;
+      });
+      setSelectedLows((prev) => new Set(prev).add(i));
+      return;
+    }
+    // low -> none
+    setSelectedLows((prev) => {
+      const n = new Set(prev);
+      n.delete(i);
+      return n;
+    });
+  }
+
+  function resetSelections() {
+    setSelectedHighs(new Set());
+    setSelectedLows(new Set());
+    setReveal(false);
+    setLastCheck(null);
+  }
+
+  const progress = useMemo(() => {
+    return (segmentIndex + 1) / totalSegments;
+  }, [segmentIndex, totalSegments]);
+
+  const check = useMemo(() => {
+    return scoreSelections({ segment, pivots, selectedHighs, selectedLows, mode: currentMode });
+  }, [segment, pivots, selectedHighs, selectedLows, currentMode]);
+
+  function doCheck() {
+    const s = scoreSelections({ segment, pivots, selectedHighs, selectedLows, mode: currentMode });
+    setLastCheck(s);
+    return s;
+  }
+
+  function nextSegment() {
+    setReveal(false);
+    setLastCheck(null);
+    setSegmentIndex((v) => clamp(v + 1, 0, totalSegments - 1));
+  }
+
+  function prevSegment() {
+    setReveal(false);
+    setLastCheck(null);
+    setSegmentIndex((v) => clamp(v - 1, 0, totalSegments - 1));
+  }
+
+  function levelUp() {
+    // highs -> lows -> both
+    if (level === "highs") setLevel("lows");
+    else if (level === "lows") setLevel("both");
+    else setLevel("both");
+    setReveal(false);
+    setLastCheck(null);
+  }
+
+  function newChart() {
+    setSeed((s) => s + 1);
+    setSegmentIndex(0);
+    resetSelections();
+  }
+
+  const passThreshold = currentMode === "both" ? 0.85 : 0.9; // make both slightly easier
+  const canAdvance = (lastCheck?.f1 ?? 0) >= passThreshold;
+
+  const levelTitle =
+    level === "highs" ? "Level 1 — Swing Highs" : level === "lows" ? "Level 2 — Swing Lows" : "Level 3 — Highs + Lows";
+
+  return (
+    <div className="min-h-screen w-full bg-neutral-50 p-4 md:p-8">
+      <div className="mx-auto max-w-6xl grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <Card className="lg:col-span-2 rounded-2xl">
+          <CardContent className="p-4 md:p-6">
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="text-xl md:text-2xl font-semibold">Swing High/Low Trainer</div>
+              <Badge className="rounded-xl" variant="secondary">
+                {levelTitle}
+              </Badge>
+              <div className="ml-auto flex items-center gap-2">
+                <Button variant="outline" className="rounded-xl" onClick={newChart}>
+                  <RotateCcw className="h-4 w-4 mr-2" /> New chart
+                </Button>
+              </div>
+            </div>
+
+            <div className="mt-3">
+              <Progress value={progress * 100} />
+              <div className="mt-2 flex items-center gap-2 text-sm text-muted-foreground">
+                <span>Segment {segmentIndex + 1} / {totalSegments}</span>
+                <span>•</span>
+                <span>Lookback L = {lookback}</span>
+                <span className="ml-auto">Progress: {fmtPct(progress)}</span>
+              </div>
+            </div>
+
+            <div className="mt-4">
+              <Chart
+                series={series}
+                segment={segment}
+                selectedHighs={selectedHighs}
+                selectedLows={selectedLows}
+                pivots={pivots}
+                mode={currentMode}
+                onTogglePoint={togglePoint}
+                reveal={reveal}
+              />
+            </div>
+
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Button className="rounded-xl" variant="outline" onClick={prevSegment} disabled={segmentIndex === 0}>
+                Prev segment
+              </Button>
+              <Button className="rounded-xl" variant="outline" onClick={nextSegment} disabled={segmentIndex >= totalSegments - 1}>
+                Next segment
+              </Button>
+
+              <div className="flex-1" />
+
+              <Button className="rounded-xl" variant="outline" onClick={resetSelections}>
+                Reset marks
+              </Button>
+              <Button
+                className="rounded-xl"
+                onClick={() => {
+                  const s = doCheck();
+                  // auto reveal if they fail hard
+                  if (s.f1 < 0.55) setReveal(true);
+                }}
+              >
+                Check
+              </Button>
+              <Button className="rounded-xl" variant={reveal ? "secondary" : "outline"} onClick={() => setReveal((v) => !v)}>
+                <HelpCircle className="h-4 w-4 mr-2" /> {reveal ? "Hide answers" : "Show answers"}
+              </Button>
+            </div>
+
+            <div className="mt-4">
+              <Card className="rounded-2xl border-0 shadow-none bg-neutral-100">
+                <CardContent className="p-4">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="secondary" className="rounded-xl">Score</Badge>
+                    <div className="text-sm text-muted-foreground">Use this like a real chart: mark pivots, then check.</div>
+                  </div>
+
+                  <div className="mt-3 grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <Stat label="F1" value={(lastCheck?.f1 ?? check.f1).toFixed(2)} />
+                    <Stat label="Precision" value={fmtPct(lastCheck?.precision ?? check.precision)} />
+                    <Stat label="Recall" value={fmtPct(lastCheck?.recall ?? check.recall)} />
+                    <Stat label="Truth pts" value={String(lastCheck?.totalTruth ?? check.totalTruth)} />
+                  </div>
+
+                  <div className="mt-3 flex items-center gap-2">
+                    {lastCheck ? (
+                      canAdvance ? (
+                        <div className="flex items-center gap-2 text-sm">
+                          <CheckCircle2 className="h-4 w-4" />
+                          <span>Pass. You can advance.</span>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-2 text-sm">
+                          <XCircle className="h-4 w-4" />
+                          <span>Not yet. Aim for F1 ≥ {passThreshold.toFixed(2)}.</span>
+                        </div>
+                      )
+                    ) : (
+                      <div className="text-sm text-muted-foreground">Click <b>Check</b> when you’re done marking this segment.</div>
+                    )}
+
+                    <div className="ml-auto flex gap-2">
+                      <Button
+                        className="rounded-xl"
+                        disabled={!canAdvance || level === "both"}
+                        onClick={levelUp}
+                      >
+                        Level up <ChevronRight className="h-4 w-4 ml-2" />
+                      </Button>
+                      <Button
+                        className="rounded-xl"
+                        disabled={!canAdvance}
+                        onClick={() => {
+                          nextSegment();
+                        }}
+                      >
+                        Next segment <ChevronRight className="h-4 w-4 ml-2" />
+                      </Button>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="rounded-2xl">
+          <CardContent className="p-4 md:p-6">
+            <div className="text-lg font-semibold">Training controls</div>
+            <div className="mt-3 text-sm text-muted-foreground">
+              This is meant to feel like you’re scrolling a real chart: you work one segment at a time.
+              You only move on after you pass.
+            </div>
+
+            <div className="mt-4">
+              <Tabs defaultValue="rules">
+                <TabsList className="rounded-xl">
+                  <TabsTrigger value="rules" className="rounded-xl">Rules</TabsTrigger>
+                  <TabsTrigger value="settings" className="rounded-xl">Settings</TabsTrigger>
+                  <TabsTrigger value="roadmap" className="rounded-xl">Next steps</TabsTrigger>
+                </TabsList>
+
+                <TabsContent value="rules" className="mt-3">
+                  <div className="space-y-3 text-sm">
+                    <div>
+                      <div className="font-medium">Swing rule (L = {lookback})</div>
+                      <div className="text-muted-foreground">
+                        A swing high is higher than the last L bars and the next L bars. Same idea for swing low.
+                      </div>
+                    </div>
+                    <div>
+                      <div className="font-medium">How to use it</div>
+                      <ul className="list-disc ml-5 text-muted-foreground space-y-1">
+                        <li>Work left → right inside the segment.</li>
+                        <li>Click a point to mark it. Click again to remove.</li>
+                        <li>In “Both” mode: click cycles None → High → Low → None.</li>
+                        <li>Hit <b>Check</b> to score. If you’re stuck, toggle <b>Show answers</b>.</li>
+                      </ul>
+                    </div>
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="settings" className="mt-3">
+                  <div className="space-y-4">
+                    <ControlRow label={`Lookback L (harder = bigger): ${lookback}`}>
+                      <Slider
+                        value={[lookback]}
+                        min={1}
+                        max={5}
+                        step={1}
+                        onValueChange={(v) => {
+                          setLookback(v[0]);
+                          setReveal(false);
+                          setLastCheck(null);
+                        }}
+                      />
+                    </ControlRow>
+
+                    <ControlRow label={`Segment size: ${segmentSize} bars`}>
+                      <Slider
+                        value={[segmentSize]}
+                        min={25}
+                        max={70}
+                        step={5}
+                        onValueChange={(v) => {
+                          setSegmentSize(v[0]);
+                          setSegmentIndex(0);
+                          setReveal(false);
+                          setLastCheck(null);
+                        }}
+                      />
+                    </ControlRow>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      <Button
+                        className="rounded-xl"
+                        variant={level === "highs" ? "default" : "outline"}
+                        onClick={() => {
+                          setLevel("highs");
+                          setReveal(false);
+                          setLastCheck(null);
+                        }}
+                      >
+                        Highs
+                      </Button>
+                      <Button
+                        className="rounded-xl"
+                        variant={level === "lows" ? "default" : "outline"}
+                        onClick={() => {
+                          setLevel("lows");
+                          setReveal(false);
+                          setLastCheck(null);
+                        }}
+                      >
+                        Lows
+                      </Button>
+                      <Button
+                        className="rounded-xl"
+                        variant={level === "both" ? "default" : "outline"}
+                        onClick={() => {
+                          setLevel("both");
+                          setReveal(false);
+                          setLastCheck(null);
+                        }}
+                      >
+                        Both
+                      </Button>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <Button className="rounded-xl" variant="outline" onClick={() => setSeed(42)}>
+                        Seed 42
+                      </Button>
+                      <Button className="rounded-xl" variant="outline" onClick={() => setLength(180)}>
+                        Reset length
+                      </Button>
+                    </div>
+                  </div>
+                </TabsContent>
+
+                <TabsContent value="roadmap" className="mt-3">
+                  <div className="text-sm text-muted-foreground space-y-3">
+                    <div className="font-medium text-foreground">What we can add next</div>
+                    <ul className="list-disc ml-5 space-y-2">
+                      <li><b>Market structure level:</b> label HH/HL/LH/LL from your pivots.</li>
+                      <li><b>BOS / CHOCH:</b> you mark the break candle and what level it broke.</li>
+                      <li><b>Liquidity sweeps:</b> identify equal highs/lows and the sweep.</li>
+                      <li><b>Real data:</b> paste CSV (timestamp, close) to train on actual pairs.</li>
+                      <li><b>Strict mode:</b> limit attempts + time, like a “live” chart exam.</li>
+                    </ul>
+                    <div className="text-xs">
+                      If you tell me your exact swing definition (ex: 3-bar, 5-bar, fractal, or your TopStep rule), I’ll adjust the logic.
+                    </div>
+                  </div>
+                </TabsContent>
+              </Tabs>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}
+
+function Stat({ label, value }) {
+  return (
+    <div className="rounded-2xl bg-white border p-3">
+      <div className="text-xs text-muted-foreground">{label}</div>
+      <div className="text-lg font-semibold">{value}</div>
+    </div>
+  );
+}
+
+function ControlRow({ label, children }) {
+  return (
+    <div className="space-y-2">
+      <div className="text-sm font-medium">{label}</div>
+      <div className="rounded-2xl border bg-white p-3">{children}</div>
+    </div>
+  );
+}
